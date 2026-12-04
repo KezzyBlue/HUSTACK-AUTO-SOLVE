@@ -68,9 +68,12 @@ function App() {
             }
         });
 
-        return results[0].result.filter(problem => {
+        const rawRows = results[0].result;
+        const unsolved = rawRows.filter(problem => {
             return problem.status === "false";
         });
+        console.log(`ScanProblem: total rows=${rawRows.length}, unsolved=${unsolved.length}`);
+        return unsolved;
     }
 
     async function EnterProblem(tabId, problem) {
@@ -382,7 +385,7 @@ int main() {
         });
     }
 
-    function WaitForPageLoad(tabId, timeout = 20000, signal) {
+    function WaitForPageLoad(tabId, timeout = 20000, signal, expectedPathname = null) {
         return new Promise((resolve, reject) => {
             if (signal?.aborted) {
                 reject(new DOMException("Stopped by user", "AbortError"));
@@ -405,11 +408,19 @@ int main() {
                 reject(new DOMException("Stopped by user", "AbortError"));
             }
 
-            function listener(updatedTabId, changeInfo) {
+            function listener(updatedTabId, changeInfo, updatedTab) {
                 if (
                     updatedTabId === tabId &&
                     changeInfo.status === "complete"
                 ) {
+                    if (expectedPathname) {
+                        try {
+                            const currentPath = new URL(updatedTab?.url || "").pathname;
+                            if (currentPath !== expectedPathname) return;
+                        } catch {
+                            return;
+                        }
+                    }
                     cleanup();
                     resolve();
                 }
@@ -419,7 +430,7 @@ int main() {
             chrome.tabs.onUpdated.addListener(listener);
         });
     }
-    async function WaitForStatement(tabId, timeout = 15000, signal) {
+    async function WaitForCondition(tabId, func, { timeout = 15000, interval = 300, world = "ISOLATED", signal, errorMessage = "Wait timeout", throwOnTimeout = true } = {}) {
         const startTime = Date.now();
 
         while (Date.now() - startTime < timeout) {
@@ -427,21 +438,80 @@ int main() {
 
             const [result] = await chrome.scripting.executeScript({
                 target: { tabId },
-                func: () => {
-                    const element = document.querySelector(
-                        '[id^="rdw-wrapper-"]'
-                    );
-
-                    return !!element && element.innerText.trim().length > 0;
-                }
+                world,
+                func
             });
 
-            if (result.result) return true;
+            if (result?.result) return true;
 
-            await sleep(300, signal);
+            await sleep(interval, signal);
         }
 
-        throw new Error("Statement render timeout");
+        if (throwOnTimeout) {
+            throw new Error(errorMessage);
+        }
+        return false;
+    }
+
+    async function WaitForStatement(tabId, timeout = 15000, signal) {
+        return WaitForCondition(
+            tabId,
+            () => {
+                const element = document.querySelector('[id^="rdw-wrapper-"]');
+                return !!element && element.innerText.trim().length > 0;
+            },
+            { timeout, signal, errorMessage: "Statement render timeout" }
+        );
+    }
+
+    async function WaitForProblemTable(tabId, timeout = 15000, signal) {
+        return WaitForCondition(
+            tabId,
+            () => [...document.querySelectorAll("tr")].some(tr => {
+                const cells = tr.querySelectorAll("td");
+                return cells.length >= 6 &&
+                    !!cells[0].querySelector("a") &&
+                    cells[5].hasAttribute("value");
+            }),
+            { timeout, signal, errorMessage: "Problem list render timeout", throwOnTimeout: false }
+        );
+    }
+
+    async function WaitForSubmissionPage(tabId, timeout = 15000, signal) {
+        return WaitForCondition(
+            tabId,
+            () => (
+                document.querySelectorAll('button[aria-label="Xem chi tiết"]').length > 0 ||
+                document.querySelectorAll('button[aria-label="Mã nguồn"]').length > 0
+            ),
+            { timeout, signal, errorMessage: "Submission page render timeout", throwOnTimeout: false }
+        );
+    }
+
+    async function WaitForTestDetail(tabId, timeout = 5000, signal) {
+        return WaitForCondition(
+            tabId,
+            () => [...document.querySelectorAll("h6")].some(el => el.innerText.trim() === "Đầu vào"),
+            { timeout, interval: 150, signal, errorMessage: "Test detail render timeout", throwOnTimeout: false }
+        );
+    }
+
+    async function WaitForEditor(tabId, timeout = 15000, signal) {
+        return WaitForCondition(
+            tabId,
+            () => !!document.querySelector("#ace-editor") && !!window.ace,
+            { timeout, world: "MAIN", signal, errorMessage: "Ace Editor render timeout" }
+        );
+    }
+
+    async function WaitForSubmitButton(tabId, timeout = 15000, signal) {
+        return WaitForCondition(
+            tabId,
+            () => [...document.querySelectorAll("button")].some(
+                btn => btn.textContent.trim() === "Nộp" && !btn.disabled
+            ),
+            { timeout, signal, errorMessage: "Submit button render timeout" }
+        );
     }
 
     function stop() {
@@ -475,8 +545,10 @@ int main() {
 
             const tabId = tab.id;
             const contest = tab.url;
+            console.log(contest);
             while (true) {
                 throwIfAborted(signal);
+                await WaitForProblemTable(tabId, 15000, signal);
                 const problemList = await ScanProblem(tabId);
                 console.log(contest);
                 console.log(problemList);
@@ -490,13 +562,12 @@ int main() {
                     console.log(`Loading ${i + 1}/${problemList.length}`);
 
                     try {
-                        const loadPromise = WaitForPageLoad(tabId, 20000, signal);
+                        const problemPathname = new URL(problem.link, contest).pathname;
+                        const loadPromise = WaitForPageLoad(tabId, 20000, signal, problemPathname);
 
                         await EnterProblem(tabId, problem.link);
 
                         await loadPromise;
-                        await sleep(2000, signal);
-
                         await WaitForStatement(tabId, 15000, signal);
 
                         const statement = await ScanStatement(tabId);
@@ -506,24 +577,23 @@ int main() {
                         let testCase = [], myCode = null;
 
                         if (submissions) {
+                            const subPathname = new URL(submissions.href, contest).pathname;
+                            const subLoadPromise = WaitForPageLoad(tabId, 20000, signal, subPathname);
                             await EnterSubmission(tabId, submissions);
-
-                            await sleep(2000, signal);
+                            await subLoadPromise;
+                            await WaitForSubmissionPage(tabId, 15000, signal);
 
                             const tests = await ScanTest(tabId);
 
-
-                            for (let i = 0; i < tests.length; i++) {
+                            for (let j = 0; j < tests.length; j++) {
                                 throwIfAborted(signal);
-                                await OpenTest(tabId, i);
+                                await OpenTest(tabId, j);
+                                await WaitForTestDetail(tabId, 5000, signal);
                                 const test = await GetTest(tabId);
                                 testCase.push(test);
-                                await sleep(100, signal);
                             }
                             myCode = await GetSourceCode(tabId);
                         }
-
-
 
                         // console.log(testCase);
                         const data = {
@@ -538,11 +608,13 @@ int main() {
                         const response = await AskGemini(data, trimmedKey);
                         throwIfAborted(signal);
                         console.log(response);
+
+                        const submitLoadPromise = WaitForPageLoad(tabId, 20000, signal, problemPathname);
                         await EnterProblem(tabId, problem.link);
-                        await loadPromise;
-                        await sleep(2000, signal);
+                        await submitLoadPromise;
+                        await WaitForEditor(tabId, 15000, signal);
                         await PasteCode(tabId, response);
-                        await sleep(1000, signal);
+                        await WaitForSubmitButton(tabId, 15000, signal);
                         await Submit(tabId);
 
                         await sleep(2000, signal);
@@ -558,10 +630,11 @@ int main() {
                     }
                 }
                 throwIfAborted(signal);
-                const loadPromise = WaitForPageLoad(tabId, 20000, signal);
-                EnterLink(tabId, contest);
+                const contestPathname = new URL(contest).pathname;
+                const loadPromise = WaitForPageLoad(tabId, 20000, signal, contestPathname);
+                await EnterLink(tabId, contest);
                 await loadPromise;
-                await sleep(2000, signal);
+                await WaitForProblemTable(tabId, 15000, signal);
             }
 
         } catch (error) {
