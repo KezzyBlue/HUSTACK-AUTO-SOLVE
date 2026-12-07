@@ -27,4 +27,5 @@ npm run build
 Then load the generated `dist` folder into Chrome.
 
 ### After installation
-You need Gemini API Key to run, you can use free key at [API keys | Google AI Studio](https://aistudio.google.com/api-keys). Paste in textbox and `Let's go`.
+You need Gemini API Key to run, you can use free key at [API keys | Google AI Studio](https://aistudio.google.com/api-keys). Paste in textbox.
+Then, just stay in contest with problem list and `Let's go`
